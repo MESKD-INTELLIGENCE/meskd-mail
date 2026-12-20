@@ -115,6 +115,27 @@ impl Sessions {
         })
     }
 
+    pub fn account_sessions(
+        &mut self,
+        browser_id: &str,
+    ) -> Vec<(String, Zeroizing<String>, JmapSessionInfo)> {
+        self.prune();
+        let Some(browser) = self.entries.iter().find(|entry| entry.id == browser_id) else {
+            return Vec::new();
+        };
+        browser
+            .accounts
+            .iter()
+            .map(|account| {
+                (
+                    account.username.clone(),
+                    account.password.clone(),
+                    account.jmap.clone(),
+                )
+            })
+            .collect()
+    }
+
     pub fn switch(&mut self, browser_id: &str, username: &str) -> bool {
         self.prune();
         let Some(browser) = self

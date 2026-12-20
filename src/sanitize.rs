@@ -190,6 +190,23 @@ pub fn block_links(html: &str) -> String {
     rewrite_links(html)
 }
 
+pub fn strip_inline_styles(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(pos) = rest.find(" style=\"") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 8..];
+        if let Some(end) = after.find('"') {
+            rest = &after[end + 1..];
+        } else {
+            rest = after;
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn rewrite_images(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut rest = html;

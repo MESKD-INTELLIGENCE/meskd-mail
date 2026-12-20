@@ -13,6 +13,11 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
+use crate::api::{
+    api_action, api_bootstrap, api_empty_trash, api_folder, api_identity, api_messages,
+    api_save_draft, api_send, api_switch_account, api_thread, api_upload, app_shell_html,
+    frame_message,
+};
 use crate::assets::{CSS, PLEX_SANS};
 use crate::config::Config;
 use crate::error::WebmailError;
@@ -20,7 +25,7 @@ use crate::html::escape_html;
 use crate::jmap::{basic_auth, JmapClient};
 use crate::sanitize::{block_images, block_links, resolve_cid, sanitize_mail_html};
 use crate::session::{random_token, random_u64, tokens_match, Active, Sessions};
-use crate::templates::{default_template_for_address, find_template, TEMPLATES};
+use crate::templates::{default_template_for_address, TEMPLATES};
 use crate::views::{bar, document, notice, CLIENT_JS};
 
 pub struct App {
@@ -34,11 +39,11 @@ pub struct App {
 
 type Shared = Arc<App>;
 
-const PAGE_SIZE: u64 = 25;
-const MAX_BODY_BYTES: usize = 524_288;
-const MAX_ATTACHMENTS: usize = 5;
-const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
-const MAX_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
+pub(crate) const PAGE_SIZE: u64 = 25;
+pub(crate) const MAX_BODY_BYTES: usize = 524_288;
+pub(crate) const MAX_ATTACHMENTS: usize = 5;
+pub(crate) const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+pub(crate) const MAX_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
 const MAX_MULTIPART_BYTES: usize = MAX_UPLOAD_BYTES + 1024 * 1024;
 const LOGIN_WINDOW: Duration = Duration::from_secs(600);
 const LOGIN_MAX_FAILURES: u32 = 8;
@@ -99,10 +104,26 @@ pub fn build(config: Config) -> Router {
                 .post(compose)
                 .layer(axum::extract::DefaultBodyLimit::max(MAX_MULTIPART_BYTES)),
         )
+        .route("/api/bootstrap", get(api_bootstrap))
+        .route("/api/messages", get(api_messages))
+        .route("/api/thread/{id}", get(api_thread))
+        .route("/api/action", post(api_action))
+        .route("/api/empty-trash", post(api_empty_trash))
+        .route("/api/account/switch", post(api_switch_account))
+        .route(
+            "/api/upload",
+            post(api_upload).layer(axum::extract::DefaultBodyLimit::max(MAX_MULTIPART_BYTES)),
+        )
+        .route("/api/draft", post(api_save_draft))
+        .route("/api/send", post(api_send))
+        .route("/api/folder", post(api_folder))
+        .route("/api/identity", post(api_identity))
+        .route("/frame/message/{id}", get(frame_message))
         .route("/jmap/download/{account}/{blob}/{name}", get(download))
         .route("/assets/style.css", get(style_css))
         .route("/assets/client.js", get(client_js))
         .route("/assets/plex-sans-latin.woff2", get(plex_font))
+        .route("/favicon.ico", get(favicon))
         .route("/healthz", get(health))
         .with_state(app)
         .layer(axum::extract::DefaultBodyLimit::max(256 * 1024))
@@ -131,7 +152,7 @@ async fn security_headers(
         headers.insert(
             header::HeaderName::from_static("content-security-policy"),
             HeaderValue::from_static(
-                "default-src 'none'; style-src 'self'; font-src 'self'; img-src 'self' data:; script-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+                "default-src 'none'; style-src 'self'; font-src 'self'; img-src 'self' data:; script-src 'self'; connect-src 'self'; frame-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
             ),
         );
     }
@@ -149,14 +170,14 @@ async fn security_headers(
             header::STRICT_TRANSPORT_SECURITY,
             HeaderValue::from_static("max-age=31536000; includeSubDomains"),
         );
+        headers.insert(
+            header::HeaderName::from_static("cross-origin-opener-policy"),
+            HeaderValue::from_static("same-origin"),
+        );
     }
     headers.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("no-store, private"),
-    );
-    headers.insert(
-        header::HeaderName::from_static("cross-origin-opener-policy"),
-        HeaderValue::from_static("same-origin"),
     );
     headers.insert(
         header::HeaderName::from_static("cross-origin-resource-policy"),
@@ -396,6 +417,11 @@ async fn plex_font() -> Response {
     ([(header::CONTENT_TYPE, "font/woff2")], PLEX_SANS).into_response()
 }
 
+async fn favicon() -> Response {
+    const SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#151921"/><path d="M8 23V9h3.2l4.8 7.5L20.8 9H24v14h-3v-8.8L16.6 21h-1.2L11 14.2V23H8z" fill="#e6ebf2"/></svg>"##;
+    ([(header::CONTENT_TYPE, "image/svg+xml")], SVG).into_response()
+}
+
 fn session_of(app: &App, id: &str) -> Option<Active> {
     let mut sessions = app
         .sessions
@@ -404,16 +430,33 @@ fn session_of(app: &App, id: &str) -> Option<Active> {
     sessions.active(id)
 }
 
-async fn authenticate(app: &App, headers: &HeaderMap) -> Result<Active, Response> {
+async fn authenticate(app: &App, headers: &HeaderMap) -> Result<Active, Box<Response>> {
     let cookie_name = session_cookie_name(app.config.secure_cookies);
     let session_id = cookie(headers, cookie_name);
     session_id
         .as_deref()
         .and_then(|id| session_of(app, id))
-        .ok_or_else(|| Redirect::to("/login").into_response())
+        .ok_or_else(|| Box::new(Redirect::to("/login").into_response()))
 }
 
-fn jmap_client(app: &App, auth: &Active) -> JmapClient {
+pub(crate) fn authenticate_api(app: &App, headers: &HeaderMap) -> Result<Active, Box<Response>> {
+    let cookie_name = session_cookie_name(app.config.secure_cookies);
+    let session_id = cookie(headers, cookie_name);
+    session_id
+        .as_deref()
+        .and_then(|id| session_of(app, id))
+        .ok_or_else(|| {
+            Box::new(
+                (
+                    StatusCode::UNAUTHORIZED,
+                    axum::Json(json!({ "error": "Sign in required." })),
+                )
+                    .into_response(),
+            )
+        })
+}
+
+pub(crate) fn jmap_client(app: &App, auth: &Active) -> JmapClient {
     JmapClient::from_session(&app.http, &auth.username, &auth.password, auth.jmap.clone())
 }
 
@@ -810,25 +853,15 @@ async fn switch_account(
     failure(&app, StatusCode::BAD_REQUEST, "Unknown account.")
 }
 
-#[derive(Deserialize, Default)]
-struct PageQuery {
-    #[serde(default)]
-    page: u64,
-    #[serde(default)]
-    q: Option<String>,
-    #[serde(default)]
-    tag: Option<String>,
+pub(crate) struct MailboxInfo {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) role: Option<String>,
+    pub(crate) unread: u64,
+    pub(crate) total: u64,
 }
 
-struct MailboxInfo {
-    id: String,
-    name: String,
-    role: Option<String>,
-    unread: u64,
-    total: u64,
-}
-
-async fn mailboxes(client: &JmapClient) -> Result<Vec<MailboxInfo>, WebmailError> {
+pub(crate) async fn mailboxes(client: &JmapClient) -> Result<Vec<MailboxInfo>, WebmailError> {
     let result = client.get("Mailbox/get", json!({})).await?;
     let list = result
         .get("list")
@@ -863,98 +896,38 @@ async fn mailboxes(client: &JmapClient) -> Result<Vec<MailboxInfo>, WebmailError
 async fn inbox(
     State(app): State<Shared>,
     headers: HeaderMap,
-    Query(query): Query<PageQuery>,
 ) -> Response {
     let auth = match authenticate(&app, &headers).await {
         Ok(auth) => auth,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
-    let client = jmap_client(&app, &auth);
-    let boxes = match mailboxes(&client).await {
-        Ok(boxes) => boxes,
-        Err(WebmailError::Unauthorized) => return Redirect::to("/login").into_response(),
-        Err(error) => return failure(&app, StatusCode::BAD_GATEWAY, &error.user_message()),
-    };
-    let inbox_id = boxes
-        .iter()
-        .find(|mailbox| mailbox.role.as_deref() == Some("inbox"))
-        .or_else(|| boxes.first())
-        .map(|mailbox| mailbox.id.clone())
-        .unwrap_or_else(|| "a".to_string());
-    list_view(
-        &app,
-        &auth,
-        &client,
-        &boxes,
-        Some(&inbox_id),
-        query.page,
-        query.q.as_deref(),
-        query.tag.as_deref(),
-    )
-    .await
+    Html(app_shell_html(&app.config.brand, &auth.csrf)).into_response()
 }
 
 async fn mailbox(
     State(app): State<Shared>,
     headers: HeaderMap,
-    Path(id): Path<String>,
-    Query(query): Query<PageQuery>,
+    Path(_id): Path<String>,
 ) -> Response {
     let auth = match authenticate(&app, &headers).await {
         Ok(auth) => auth,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
-    let client = jmap_client(&app, &auth);
-    let boxes = match mailboxes(&client).await {
-        Ok(boxes) => boxes,
-        Err(WebmailError::Unauthorized) => return Redirect::to("/login").into_response(),
-        Err(error) => return failure(&app, StatusCode::BAD_GATEWAY, &error.user_message()),
-    };
-    if !boxes.iter().any(|mailbox| mailbox.id == id) {
-        return failure(&app, StatusCode::NOT_FOUND, "That mailbox does not exist.");
-    }
-    list_view(
-        &app,
-        &auth,
-        &client,
-        &boxes,
-        Some(&id),
-        query.page,
-        query.q.as_deref(),
-        query.tag.as_deref(),
-    )
-    .await
+    Html(app_shell_html(&app.config.brand, &auth.csrf)).into_response()
 }
 
 async fn global_search(
     State(app): State<Shared>,
     headers: HeaderMap,
-    Query(query): Query<PageQuery>,
 ) -> Response {
     let auth = match authenticate(&app, &headers).await {
         Ok(auth) => auth,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
-    let client = jmap_client(&app, &auth);
-    let boxes = match mailboxes(&client).await {
-        Ok(boxes) => boxes,
-        Err(WebmailError::Unauthorized) => return Redirect::to("/login").into_response(),
-        Err(error) => return failure(&app, StatusCode::BAD_GATEWAY, &error.user_message()),
-    };
-    list_view(
-        &app,
-        &auth,
-        &client,
-        &boxes,
-        None,
-        query.page,
-        query.q.as_deref(),
-        query.tag.as_deref(),
-    )
-    .await
+    Html(app_shell_html(&app.config.brand, &auth.csrf)).into_response()
 }
 
-fn build_search_filter(mailbox_id: Option<&str>, q: Option<&str>, tag: Option<&str>) -> Value {
+pub(crate) fn build_search_filter(mailbox_id: Option<&str>, q: Option<&str>, tag: Option<&str>) -> Value {
     let mut filter = serde_json::Map::new();
     if let Some(id) = mailbox_id {
         filter.insert("inMailbox".to_string(), json!(id));
@@ -997,177 +970,6 @@ fn build_search_filter(mailbox_id: Option<&str>, q: Option<&str>, tag: Option<&s
         _ => {}
     }
     Value::Object(filter)
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn list_view(
-    app: &App,
-    auth: &Active,
-    client: &JmapClient,
-    boxes: &[MailboxInfo],
-    mailbox_id: Option<&str>,
-    page: u64,
-    q: Option<&str>,
-    tag: Option<&str>,
-) -> Response {
-    let search = q.map(str::trim).filter(|value| !value.is_empty());
-    let filter = build_search_filter(mailbox_id, search, tag);
-    let position = page.saturating_mul(PAGE_SIZE);
-    let query = json!({
-        "filter": filter,
-        "sort": [{"property": "receivedAt", "isAscending": false}],
-        "position": position,
-        "limit": PAGE_SIZE,
-        "collapseThreads": true,
-        "calculateTotal": true
-    });
-    let query_args = match client.get("Email/query", query).await {
-        Ok(args) => args,
-        Err(WebmailError::Unauthorized) => return Redirect::to("/login").into_response(),
-        Err(error) => return failure(app, StatusCode::BAD_GATEWAY, &error.user_message()),
-    };
-    let ids: Vec<String> = query_args
-        .get("ids")
-        .and_then(Value::as_array)
-        .map(|ids| {
-            ids.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    let total = query_args.get("total").and_then(Value::as_u64).unwrap_or(0);
-    let mut emails = Vec::new();
-    if !ids.is_empty() {
-        let get = json!({
-            "ids": ids,
-            "properties": ["id", "from", "to", "subject", "preview", "receivedAt", "keywords", "hasAttachment"],
-            "bodyProperties": []
-        });
-        match client.get("Email/get", get).await {
-            Ok(args) => {
-                emails = args
-                    .get("list")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-            }
-            Err(WebmailError::Unauthorized) => return Redirect::to("/login").into_response(),
-            Err(error) => return failure(app, StatusCode::BAD_GATEWAY, &error.user_message()),
-        }
-    }
-    let active_box = mailbox_id.and_then(|id| boxes.iter().find(|b| b.id == id));
-    let role = active_box.and_then(|b| b.role.as_deref());
-    let show_to = matches!(role, Some("sent") | Some("drafts"));
-    let is_trash = role == Some("trash");
-    let heading = match (active_box, tag) {
-        (Some(b), _) => b.name.clone(),
-        (None, Some("open")) => "Tickets: Open".to_string(),
-        (None, Some("waiting")) => "Tickets: Waiting".to_string(),
-        (None, Some("closed")) => "Tickets: Closed".to_string(),
-        (None, Some("unread")) => "Unread".to_string(),
-        (None, Some("starred")) => "Starred".to_string(),
-        (None, _) => "Search results".to_string(),
-    };
-    let last = position.saturating_add(PAGE_SIZE).min(total);
-    let base_href = match mailbox_id {
-        Some(id) => format!("/mailbox/{}", escape_html(id)),
-        None => "/search".to_string(),
-    };
-    let mut qs = String::new();
-    if let Some(text) = search {
-        qs.push_str(&format!("&q={}", percent_encode(text)));
-    }
-    if let Some(t) = tag.filter(|v| !v.is_empty()) {
-        qs.push_str(&format!("&tag={}", percent_encode(t)));
-    }
-    let pager = if total > PAGE_SIZE {
-        let previous = if page > 0 {
-            format!("<a href=\"{base_href}?page={}{qs}\">Newer</a>", page - 1)
-        } else {
-            String::new()
-        };
-        let next = if last < total {
-            format!("<a href=\"{base_href}?page={}{qs}\">Older</a>", page + 1)
-        } else {
-            String::new()
-        };
-        format!(
-            "<span class=\"pager\">{previous} {}-{last} of {total} {next}</span>",
-            position.saturating_add(1)
-        )
-    } else {
-        String::new()
-    };
-    let mut rows = String::new();
-    for email in &emails {
-        rows.push_str(&email_row(email, show_to, mailbox_id.is_some()));
-    }
-    if rows.is_empty() {
-        let empty_msg = if search.is_some() {
-            "No messages match your search."
-        } else {
-            "No messages here."
-        };
-        rows.push_str(&format!("<li class=\"empty\">{empty_msg}</li>"));
-    }
-    let search_form = format!(
-        "<form class=\"search\" method=\"get\" action=\"{base_href}\">{tag_hidden}<label class=\"sr\" for=\"mail-search\">Filter messages</label><input id=\"mail-search\" type=\"search\" name=\"q\" value=\"{value}\" placeholder=\"Filter (from:, to:, subject:, has:attachment)\"><button class=\"btn\" type=\"submit\">Filter</button>{clear}</form>",
-        tag_hidden = tag
-            .filter(|v| !v.is_empty())
-            .map(|t| format!("<input type=\"hidden\" name=\"tag\" value=\"{}\">", escape_html(t)))
-            .unwrap_or_default(),
-        value = escape_html(search.unwrap_or("")),
-        clear = if search.is_some() {
-            format!("<a class=\"btn\" href=\"{base_href}\">Clear</a>")
-        } else {
-            String::new()
-        }
-    );
-    let empty_trash_btn = if is_trash && total > 0 {
-        format!(
-            "<form method=\"post\" action=\"/mailbox/{}/empty-trash\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"btn btn-danger btn-sm\" type=\"submit\">Empty trash</button></form>",
-            escape_html(mailbox_id.unwrap_or("")),
-            escape_html(&auth.csrf)
-        )
-    } else {
-        String::new()
-    };
-    let list_body = if let Some(mid) = mailbox_id {
-        let move_opts: String = boxes
-            .iter()
-            .filter(|b| b.id != mid)
-            .map(|b| {
-                format!(
-                    "<option value=\"{}\">{}</option>",
-                    escape_html(&b.id),
-                    escape_html(&b.name)
-                )
-            })
-            .collect();
-        let delete_label = if is_trash { "Delete forever" } else { "Delete" };
-        let delete_val = if is_trash { "destroy" } else { "delete" };
-        format!(
-            "<form method=\"post\" action=\"/mailbox/{mid}/bulk\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><div class=\"bulk-bar\"><label><input type=\"checkbox\" data-select-all> All</label><button class=\"btn btn-sm\" type=\"submit\" name=\"action\" value=\"mark-read\">Read</button><button class=\"btn btn-sm\" type=\"submit\" name=\"action\" value=\"mark-unread\">Unread</button><button class=\"btn btn-sm\" type=\"submit\" name=\"action\" value=\"star\">Star</button><button class=\"btn btn-sm btn-danger\" type=\"submit\" name=\"action\" value=\"{delete_val}\">{delete_label}</button><select name=\"mailbox\" aria-label=\"Target folder\">{move_opts}</select><button class=\"btn btn-sm\" type=\"submit\" name=\"action\" value=\"move\">Move</button></div><ul class=\"rows\">{rows}</ul></form>",
-            mid = escape_html(mid),
-            csrf = escape_html(&auth.csrf),
-        )
-    } else {
-        format!("<ul class=\"rows\">{rows}</ul>")
-    };
-    let list = format!(
-        "<section class=\"pane\" aria-label=\"{h}\"><div class=\"list-head\"><h2>{h}</h2>{empty_trash_btn}{pager}</div>{search_form}{list_body}</section>",
-        h = escape_html(&heading)
-    );
-    let reader = "<section class=\"reader\"><p class=\"empty\">Select a message to read it. Shortcuts: c compose, / search, j/k navigate.</p></section>";
-    let body = format!(
-        "{}<main class=\"wrap\"><div class=\"grid\">{}{}{}</div></main>",
-        bar(&app.config.brand, Some(auth)),
-        sidebar(boxes, mailbox_id, tag, &auth.csrf),
-        list,
-        reader
-    );
-    Html(document(&heading, &app.config.brand, &body)).into_response()
 }
 
 fn sidebar(boxes: &[MailboxInfo], active: Option<&str>, active_tag: Option<&str>, csrf: &str) -> String {
@@ -1259,83 +1061,6 @@ fn ticket_pill(keywords: Option<&serde_json::Map<String, Value>>) -> &'static st
     }
 }
 
-fn email_row(email: &Value, show_to: bool, selectable: bool) -> String {
-    let id = text(email, "id");
-    let subject = text(email, "subject");
-    let subject = if subject.is_empty() {
-        "(no subject)".to_string()
-    } else {
-        subject
-    };
-    let field = if show_to { "to" } else { "from" };
-    let party = email
-        .get(field)
-        .and_then(Value::as_array)
-        .and_then(|list| list.first())
-        .map(|address| {
-            address
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|name| !name.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| text(address, "email"))
-        })
-        .unwrap_or_else(|| {
-            if show_to {
-                "(no recipient)".to_string()
-            } else {
-                "Unknown sender".to_string()
-            }
-        });
-    let party = if show_to {
-        format!("To: {party}")
-    } else {
-        party
-    };
-    let preview = text(email, "preview");
-    let when = short_date(&text(email, "receivedAt"));
-    let kw = email.get("keywords").and_then(Value::as_object);
-    let unread = kw.map(|k| !k.contains_key("$seen")).unwrap_or(false);
-    let flagged = kw.map(|k| k.contains_key("$flagged")).unwrap_or(false);
-    let has_att = email
-        .get("hasAttachment")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let ticket = ticket_pill(kw);
-    let att = if has_att {
-        "<span class=\"pill\" title=\"Has attachment\">File</span>"
-    } else {
-        ""
-    };
-    let check = if selectable {
-        format!(
-            "<span class=\"row-check\"><input type=\"checkbox\" name=\"ids\" value=\"{}\" aria-label=\"Select message\"></span>",
-            escape_html(&id)
-        )
-    } else {
-        String::new()
-    };
-    format!(
-        "<li class=\"row{read_cls}\">{check}<a href=\"/message/{id}\"><span class=\"meta-top\">{dot}{star}<span class=\"from\">{party}</span>{ticket}{att}<span class=\"when\">{when}</span></span><span class=\"subject\">{subject}</span><span class=\"preview\">{preview}</span></a></li>",
-        read_cls = if unread { "" } else { " is-read" },
-        id = escape_html(&id),
-        dot = if unread {
-            "<span class=\"unread\" aria-label=\"Unread\"></span>"
-        } else {
-            ""
-        },
-        star = if flagged {
-            "<span class=\"starred\" aria-label=\"Starred\">&#9733;</span>"
-        } else {
-            ""
-        },
-        party = escape_html(&party),
-        when = escape_html(&when),
-        subject = escape_html(&subject),
-        preview = escape_html(&preview)
-    )
-}
-
 async fn bulk_action(
     State(app): State<Shared>,
     headers: HeaderMap,
@@ -1344,7 +1069,7 @@ async fn bulk_action(
 ) -> Response {
     let auth = match authenticate(&app, &headers).await {
         Ok(auth) => auth,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let mut csrf = String::new();
     let mut action_name = String::new();
@@ -1429,7 +1154,7 @@ async fn empty_trash(
 ) -> Response {
     let auth = match authenticate(&app, &headers).await {
         Ok(auth) => auth,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if !tokens_match(&auth.csrf, &form.csrf) {
         return failure(&app, StatusCode::FORBIDDEN, "That form expired. Reload the page.");
@@ -1483,7 +1208,7 @@ async fn create_folder(
 ) -> Response {
     let auth = match authenticate(&app, &headers).await {
         Ok(auth) => auth,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if !tokens_match(&auth.csrf, &form.csrf) {
         return failure(&app, StatusCode::FORBIDDEN, "That form expired. Reload the page.");
@@ -1508,7 +1233,7 @@ async fn rename_folder(
 ) -> Response {
     let auth = match authenticate(&app, &headers).await {
         Ok(auth) => auth,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if !tokens_match(&auth.csrf, &form.csrf) {
         return failure(&app, StatusCode::FORBIDDEN, "That form expired. Reload the page.");
@@ -1537,7 +1262,7 @@ async fn delete_folder(
 ) -> Response {
     let auth = match authenticate(&app, &headers).await {
         Ok(auth) => auth,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if !tokens_match(&auth.csrf, &form.csrf) {
         return failure(&app, StatusCode::FORBIDDEN, "That form expired. Reload the page.");
@@ -1568,15 +1293,13 @@ async fn delete_folder(
 async fn message(
     State(app): State<Shared>,
     headers: HeaderMap,
-    Path(id): Path<String>,
+    Path(_id): Path<String>,
 ) -> Response {
     let auth = match authenticate(&app, &headers).await {
         Ok(auth) => auth,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
-    let client = jmap_client(&app, &auth);
-    let boxes = mailboxes(&client).await.unwrap_or_default();
-    render_message(&app, &auth, &client, &boxes, &id, MessageOptions::default()).await
+    Html(app_shell_html(&app.config.brand, &auth.csrf)).into_response()
 }
 
 #[derive(Default)]
@@ -1906,7 +1629,7 @@ async fn render_message(
     response
 }
 
-fn body_value<'a>(body_values: &'a Value, part: &Value) -> Option<&'a str> {
+pub(crate) fn body_value<'a>(body_values: &'a Value, part: &Value) -> Option<&'a str> {
     let part_id = part.get("partId").and_then(Value::as_str)?;
     body_values
         .get(part_id)
@@ -1957,7 +1680,7 @@ async fn load_images(
 ) -> Response {
     let auth = match authenticate(&app, &headers).await {
         Ok(auth) => auth,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if !tokens_match(&auth.csrf, &form.csrf) {
         return failure(&app, StatusCode::FORBIDDEN, "That form expired. Reload the message.");
@@ -1980,7 +1703,7 @@ async fn open_link(
 ) -> Response {
     let auth = match authenticate(&app, &headers).await {
         Ok(auth) => auth,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if !tokens_match(&auth.csrf, &form.csrf) {
         return failure(&app, StatusCode::FORBIDDEN, "That form expired. Reload the message.");
@@ -2014,7 +1737,7 @@ async fn action(
 ) -> Response {
     let auth = match authenticate(&app, &headers).await {
         Ok(auth) => auth,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if !tokens_match(&auth.csrf, &form.csrf) {
         return failure(&app, StatusCode::FORBIDDEN, "That form expired. Reload the message.");
@@ -2099,16 +1822,6 @@ async fn action(
     }
 }
 
-#[derive(Deserialize, Default)]
-struct ComposeQuery {
-    reply: Option<String>,
-    #[serde(rename = "reply-all")]
-    reply_all: Option<String>,
-    forward: Option<String>,
-    draft: Option<String>,
-    template: Option<String>,
-}
-
 struct ComposeDraft {
     heading: &'static str,
     draft_id: String,
@@ -2119,110 +1832,15 @@ struct ComposeDraft {
     body: String,
 }
 
-impl ComposeDraft {
-    fn empty() -> Self {
-        Self {
-            heading: "New message",
-            draft_id: String::new(),
-            to: String::new(),
-            cc: String::new(),
-            bcc: String::new(),
-            subject: String::new(),
-            body: String::new(),
-        }
-    }
-}
-
 async fn compose_page(
     State(app): State<Shared>,
     headers: HeaderMap,
-    Query(query): Query<ComposeQuery>,
 ) -> Response {
     let auth = match authenticate(&app, &headers).await {
         Ok(auth) => auth,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
-    let mut draft = ComposeDraft::empty();
-    let client = jmap_client(&app, &auth);
-    let identity = match identities(&client).await {
-        Ok(list) => list.into_iter().next(),
-        Err(error) => {
-            tracing::warn!("identity lookup failed: {error}");
-            None
-        }
-    };
-    let signature = identity
-        .as_ref()
-        .map(|identity| identity.signature.clone())
-        .unwrap_or_default();
-    let me = identity
-        .as_ref()
-        .map(|identity| identity.email.clone())
-        .unwrap_or_default();
-    let reply_id = query.reply.as_deref();
-    let reply_all_id = query.reply_all.as_deref();
-    let forward_id = query.forward.as_deref();
-    if let Some(id) = query.draft.as_deref() {
-        match load_draft(&client, id).await {
-            Ok(Some(saved)) => draft = saved,
-            Ok(None) => return failure(&app, StatusCode::NOT_FOUND, "That draft does not exist."),
-            Err(error) => return failure(&app, StatusCode::BAD_GATEWAY, &error.user_message()),
-        }
-    } else if let Some(id) = reply_id.or(reply_all_id).or(forward_id) {
-        let reply = reply_id.is_some();
-        let reply_all = reply_all_id.is_some();
-        match load_original(&client, id).await {
-            Ok(Some(original)) => {
-                if reply || reply_all {
-                    draft.heading = if reply_all { "Reply all" } else { "Reply" };
-                    let mut recipients: Vec<String> = Vec::new();
-                    let source = if reply_all {
-                        format!("{}, {}, {}", original.reply_to, original.to, original.cc)
-                    } else {
-                        original.reply_to.clone()
-                    };
-                    for address in source.split(',') {
-                        let address = address.trim().to_string();
-                        if !address.is_empty()
-                            && !address.eq_ignore_ascii_case(&me)
-                            && !recipients
-                                .iter()
-                                .any(|known| known.eq_ignore_ascii_case(&address))
-                        {
-                            recipients.push(address);
-                        }
-                    }
-                    draft.to = recipients.join(", ");
-                    draft.subject = prefixed_subject("Re:", &original.subject);
-                    draft.body = format!(
-                        "\n\nOn {}, {} wrote:\n{}",
-                        original.date,
-                        original.from,
-                        quote(&original.text)
-                    );
-                } else {
-                    draft.heading = "Forward";
-                    draft.subject = prefixed_subject("Fwd:", &original.subject);
-                    draft.body = format!(
-                        "\n\n---------- Forwarded message ----------\nFrom: {}\nDate: {}\nSubject: {}\n\n{}",
-                        original.from, original.date, original.subject, original.text
-                    );
-                }
-            }
-            Ok(None) => return failure(&app, StatusCode::NOT_FOUND, "That message does not exist."),
-            Err(error) => return failure(&app, StatusCode::BAD_GATEWAY, &error.user_message()),
-        }
-    } else if let Some(tpl_id) = query.template.as_deref() {
-        if let Some(tpl) = find_template(tpl_id) {
-            draft.subject = tpl.subject.to_string();
-            draft.body = tpl.body.to_string();
-        }
-    }
-    let signature = signature.trim_end();
-    if !signature.is_empty() && query.draft.is_none() && query.template.is_none() {
-        draft.body.push_str(&format!("\n\n-- \n{signature}"));
-    }
-    compose_form(&app.config.brand, &auth, None, &draft)
+    Html(app_shell_html(&app.config.brand, &auth.csrf)).into_response()
 }
 
 fn compose_form(
@@ -2335,7 +1953,7 @@ async fn compose(
 ) -> Response {
     let auth = match authenticate(&app, &headers).await {
         Ok(auth) => auth,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let mut fields = ComposeFields::default();
     let mut files: Vec<PendingFile> = Vec::new();
@@ -2616,16 +2234,16 @@ async fn compose(
     }
 }
 
-struct Identity {
-    id: String,
-    email: String,
-    from: Value,
-    drafts_id: String,
-    sent_id: String,
-    signature: String,
+pub(crate) struct Identity {
+    pub(crate) id: String,
+    pub(crate) email: String,
+    pub(crate) from: Value,
+    pub(crate) drafts_id: String,
+    pub(crate) sent_id: String,
+    pub(crate) signature: String,
 }
 
-async fn identities(client: &JmapClient) -> Result<Vec<Identity>, WebmailError> {
+pub(crate) async fn identities(client: &JmapClient) -> Result<Vec<Identity>, WebmailError> {
     let result = client
         .get_using(
             "Identity/get",
@@ -2672,196 +2290,7 @@ async fn identities(client: &JmapClient) -> Result<Vec<Identity>, WebmailError> 
         .collect())
 }
 
-struct OriginalMail {
-    from: String,
-    reply_to: String,
-    to: String,
-    cc: String,
-    subject: String,
-    date: String,
-    text: String,
-}
-
-async fn load_original(
-    client: &JmapClient,
-    id: &str,
-) -> Result<Option<OriginalMail>, WebmailError> {
-    let args = client
-        .get(
-            "Email/get",
-            json!({
-                "ids": [id],
-                "properties": ["from", "replyTo", "to", "cc", "subject", "sentAt", "receivedAt", "textBody", "htmlBody", "bodyValues"],
-                "bodyProperties": ["partId", "type"],
-                "fetchTextBodyValues": true,
-                "fetchHTMLBodyValues": true,
-                "maxBodyValueBytes": MAX_BODY_BYTES
-            }),
-        )
-        .await?;
-    let Some(email) = args
-        .get("list")
-        .and_then(Value::as_array)
-        .and_then(|list| list.first())
-    else {
-        return Ok(None);
-    };
-    let first_address = |field: &str| -> Option<String> {
-        email
-            .get(field)
-            .and_then(Value::as_array)
-            .and_then(|list| list.first())
-            .and_then(|address| address.get("email"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
-    };
-    let from_email = first_address("from").unwrap_or_default();
-    let reply_to = first_address("replyTo").unwrap_or_else(|| from_email.clone());
-    let address_list = |field: &str| -> String {
-        email
-            .get(field)
-            .and_then(Value::as_array)
-            .map(|list| {
-                list.iter()
-                    .filter_map(|address| address.get("email").and_then(Value::as_str))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .unwrap_or_default()
-    };
-    let to = address_list("to");
-    let cc = address_list("cc");
-    let from = email
-        .get("from")
-        .and_then(Value::as_array)
-        .and_then(|list| list.first())
-        .map(|address| {
-            let email = text(address, "email");
-            let name = address.get("name").and_then(Value::as_str).unwrap_or("");
-            if name.is_empty() {
-                email
-            } else {
-                format!("{name} <{email}>")
-            }
-        })
-        .unwrap_or_else(|| from_email.clone());
-    let subject = text(email, "subject");
-    let date = {
-        let stamp = text(email, "receivedAt");
-        let stamp = if stamp.is_empty() {
-            text(email, "sentAt")
-        } else {
-            stamp
-        };
-        long_date(&stamp)
-    };
-    let body_values = email.get("bodyValues").cloned().unwrap_or(Value::Null);
-    let text_body = email
-        .get("textBody")
-        .and_then(Value::as_array)
-        .and_then(|parts| parts.first())
-        .and_then(|part| body_value(&body_values, part).map(str::to_string));
-    let html_body = email
-        .get("htmlBody")
-        .and_then(Value::as_array)
-        .and_then(|parts| parts.first())
-        .and_then(|part| body_value(&body_values, part).map(str::to_string));
-    let text = text_body
-        .or_else(|| html_body.map(|html| html_to_text(&html)))
-        .unwrap_or_default();
-    Ok(Some(OriginalMail {
-        from,
-        reply_to,
-        to,
-        cc,
-        subject,
-        date,
-        text,
-    }))
-}
-
-async fn load_draft(client: &JmapClient, id: &str) -> Result<Option<ComposeDraft>, WebmailError> {
-    let args = client
-        .get(
-            "Email/get",
-            json!({
-                "ids": [id],
-                "properties": ["to", "cc", "bcc", "subject", "bodyValues", "textBody", "htmlBody"],
-                "bodyProperties": ["partId", "type"],
-                "fetchTextBodyValues": true,
-                "fetchHTMLBodyValues": true,
-                "maxBodyValueBytes": MAX_BODY_BYTES
-            }),
-        )
-        .await?;
-    let Some(email) = args
-        .get("list")
-        .and_then(Value::as_array)
-        .and_then(|list| list.first())
-    else {
-        return Ok(None);
-    };
-    let addresses = |field: &str| -> String {
-        email
-            .get(field)
-            .and_then(Value::as_array)
-            .map(|list| {
-                list.iter()
-                    .filter_map(|address| address.get("email").and_then(Value::as_str))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .unwrap_or_default()
-    };
-    let body_values = email.get("bodyValues").cloned().unwrap_or(Value::Null);
-    let body = email
-        .get("textBody")
-        .and_then(Value::as_array)
-        .and_then(|parts| parts.first())
-        .or_else(|| {
-            email
-                .get("htmlBody")
-                .and_then(Value::as_array)
-                .and_then(|parts| parts.first())
-        })
-        .and_then(|part| body_value(&body_values, part))
-        .map(|raw| {
-            if raw.trim_start().starts_with('<') {
-                html_to_text(raw)
-            } else {
-                raw.to_string()
-            }
-        })
-        .unwrap_or_default();
-    Ok(Some(ComposeDraft {
-        heading: "Edit draft",
-        draft_id: id.to_string(),
-        to: addresses("to"),
-        cc: addresses("cc"),
-        bcc: addresses("bcc"),
-        subject: text(email, "subject"),
-        body,
-    }))
-}
-
-fn prefixed_subject(prefix: &str, subject: &str) -> String {
-    if subject.to_lowercase().starts_with(&prefix.to_lowercase()) {
-        subject.to_string()
-    } else if subject.is_empty() {
-        prefix.to_string()
-    } else {
-        format!("{prefix} {subject}")
-    }
-}
-
-fn quote(text: &str) -> String {
-    text.lines()
-        .map(|line| format!("> {line}"))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn html_to_text(html: &str) -> String {
+pub(crate) fn html_to_text(html: &str) -> String {
     let mut out = String::new();
     let mut in_tag = false;
     for ch in html.chars() {
@@ -2885,7 +2314,7 @@ fn html_to_text(html: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn parse_recipients(raw: &str) -> Vec<String> {
+pub(crate) fn parse_recipients(raw: &str) -> Vec<String> {
     raw.split([',', ';'])
         .map(str::trim)
         .filter(|part| {
@@ -2908,7 +2337,7 @@ fn parse_recipients(raw: &str) -> Vec<String> {
         .collect()
 }
 
-fn enable_links(html: &str) -> String {
+pub(crate) fn enable_links(html: &str) -> String {
     let out = html.replace("<a class=\"blocked-link\" data-href=\"", "<a href=\"");
     out.replace(
         "\" rel=\"noopener noreferrer nofollow\" title=\"Link is disabled until you confirm it\">",
@@ -2916,7 +2345,7 @@ fn enable_links(html: &str) -> String {
     )
 }
 
-fn text_body_html(text: &str) -> String {
+pub(crate) fn text_body_html(text: &str) -> String {
     format!("<pre class=\"plain-body\">{}</pre>", escape_html(text))
 }
 
@@ -2941,7 +2370,7 @@ fn address_line(email: &Value, field: &str) -> String {
         .unwrap_or_default()
 }
 
-fn percent_encode(text: &str) -> String {
+pub(crate) fn percent_encode(text: &str) -> String {
     percent_encoding::utf8_percent_encode(text, percent_encoding::NON_ALPHANUMERIC).to_string()
 }
 
@@ -2974,19 +2403,19 @@ fn human_size(bytes: u64) -> String {
     }
 }
 
-fn short_date(value: &str) -> String {
+pub(crate) fn short_date(value: &str) -> String {
     chrono::DateTime::parse_from_rfc3339(value)
         .map(|date| date.format("%d %b %H:%M").to_string())
         .unwrap_or_else(|_| value.to_string())
 }
 
-fn long_date(value: &str) -> String {
+pub(crate) fn long_date(value: &str) -> String {
     chrono::DateTime::parse_from_rfc3339(value)
         .map(|date| date.format("%d %B %Y, %H:%M").to_string())
         .unwrap_or_else(|_| value.to_string())
 }
 
-fn text(value: &Value, key: &str) -> String {
+pub(crate) fn text(value: &Value, key: &str) -> String {
     value
         .get(key)
         .and_then(Value::as_str)
@@ -3100,7 +2529,7 @@ fn safe_filename(name: &str) -> String {
         .collect()
 }
 
-fn safe_attachment_name(name: &str) -> String {
+pub(crate) fn safe_attachment_name(name: &str) -> String {
     let cleaned: String = name
         .chars()
         .filter(|ch| !ch.is_control())
@@ -3114,7 +2543,7 @@ fn safe_attachment_name(name: &str) -> String {
     }
 }
 
-fn clean_content_type(raw: &str) -> String {
+pub(crate) fn clean_content_type(raw: &str) -> String {
     let kind = raw
         .split(';')
         .next()
@@ -3134,7 +2563,7 @@ fn clean_content_type(raw: &str) -> String {
     }
 }
 
-fn find_mailbox<'a>(boxes: &'a [MailboxInfo], target: &str) -> Option<&'a MailboxInfo> {
+pub(crate) fn find_mailbox<'a>(boxes: &'a [MailboxInfo], target: &str) -> Option<&'a MailboxInfo> {
     boxes
         .iter()
         .find(|mailbox| mailbox.role.as_deref() == Some(target))
@@ -3285,10 +2714,10 @@ mod tests {
 
     #[test]
     fn honeypot_addresses_match_exactly() {
-        let traps = vec!["trap@example.com".to_string()];
-        assert!(is_honeypot(" Trap@Example.com ", &traps));
-        assert!(!is_honeypot("contact@example.com", &traps));
+        let traps = vec!["trap@meskd.com".to_string()];
+        assert!(is_honeypot(" Trap@Meskd.com ", &traps));
+        assert!(!is_honeypot("contact@meskd.com", &traps));
         assert!(!is_honeypot("", &traps));
-        assert!(!is_honeypot("trap@example.com", &[]));
+        assert!(!is_honeypot("trap@meskd.com", &[]));
     }
 }

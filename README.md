@@ -1,22 +1,22 @@
 # Meskd Mail
 
-A minimal, server-rendered Rust webmail server built for [Stalwart Mail Server](https://stalw.art/) and any RFC 8620 / RFC 8621 JMAP server.
+A self-hosted, single-binary Rust webmail client built for [Stalwart Mail Server](https://stalw.art/) and any RFC 8620 / RFC 8621 JMAP server.
 
-No client-side JavaScript framework, no database of its own, and no plaintext credentials on disk. Credentials live only in zeroized memory for the lifetime of an active browser session.
+Zero client-side frameworks, zero external CDNs, zero local database, and no plaintext credentials on disk. Credentials live only in zeroized memory for the lifetime of an active browser session.
 
 ## What it does
 
-- Connects directly to Stalwart or any RFC 8620 JMAP server using standard `/.well-known/jmap` discovery (with automatic `/jmap/session` fallback and origin pinning)
-- Server-rendered HTML and embedded font/CSS with zero external CDN requests
-- Multi-account switcher in one browser session, with quick switching between mailboxes
-- Full mailbox management: create, rename and delete custom folders, bulk triage (read, unread, star, move, delete), empty Trash, and permanent delete inside Trash
-- Conversation thread strip on open messages (`Thread/get`)
-- Operator search across all folders (`from:`, `to:`, `subject:`, `has:attachment`)
-- JMAP keyword workflow tags (`$ticket_open`, `$ticket_waiting`, `$ticket_closed`) with dedicated sidebar views
-- Compose, reply, reply-all, forward, save drafts, multipart attachments, and customizable reply templates
-- Safe HTML reader powered by `ammonia`: scripts and event handlers stripped, remote images blocked by default, links disabled until explicitly enabled per view, and attachments proxied with `Content-Security-Policy: sandbox`
-- Keyboard shortcuts (`c` compose, `/` search, `j`/`k` navigate, `r` reply, `Esc` blur)
-- Optional honeypot addresses and decoy admin paths with automatic IP / IPv6 `/64` bans
+- Connects directly to Stalwart or any RFC 8620 JMAP server using `/.well-known/jmap` discovery (with `/jmap/session` fallback and strict origin pinning)
+- Full-viewport responsive 3-pane workspace with embedded IBM Plex Sans font and monochrome SVG icons
+- Multi-account sessions with live per-account Inbox unread counts in the rail and one-click switching
+- Inline stacked conversation threads (`Thread/get`) with collapsible older messages and a docked quick-reply box (Reply, Reply all, Forward, templates, `Ctrl+Enter` send)
+- Floating/docked Compose drawer with minimize/expand, interactive To/Cc/Bcc recipient chips, recent-contact autocomplete, drag-and-drop multi-file uploads, automatic draft saving, and one-click reply templates
+- Sender display name and signature editor backed by JMAP `Identity/set`
+- Instant search across folders (`from:`, `to:`, `subject:`, `has:attachment`) with clickable filter chips (`Unread`, `Starred`, `Has file`, `Open`, `Waiting`)
+- Hover quick-actions on rows, bulk triage, Undo toast notifications, custom folder create/rename/delete, Empty Trash, and JMAP keyword workflow tags (`$ticket_open`, `$ticket_waiting`, `$ticket_closed`)
+- Defense-in-depth reader: `ammonia`-sanitized HTML, remote tracking images blocked by default and only loaded inside a sandboxed `script-src 'none'` iframe on click, external links disabled until enabled per view with confirmation, and attachments proxied with `Content-Security-Policy: sandbox`
+- Keyboard shortcuts (`?` help modal, `c` compose, `/` search, `j`/`k` navigate, `e` archive, `#` delete, `s` star, `u` unread, `r`/`a`/`f` reply/all/forward, `Ctrl+Enter` send)
+- Hardened session security: 256-bit CSPRNG session IDs with rotation on login, pre-auth double-submit CSRF, `X-CSRF-Token` + `Sec-Fetch-Site`/`Origin` enforcement on all API mutations, per-session serialization lock, IPv6 `/64` rate limiting, and optional honeypot / decoy path IP bans
 
 ## Quick start
 
@@ -37,7 +37,7 @@ Open `http://127.0.0.1:8082` and sign in with any account hosted by your Stalwar
 
 ## Configuration
 
-All settings come from environment variables (`MESKD_MAIL_*`; legacy `MESKD_WEBMAIL_*` names are also accepted as fallback):
+All settings come from environment variables (`MESKD_MAIL_*`; legacy `MESKD_WEBMAIL_*` names are accepted as fallback):
 
 | Variable | Default | Description |
 | --- | --- | --- |
@@ -46,7 +46,7 @@ All settings come from environment variables (`MESKD_MAIL_*`; legacy `MESKD_WEBM
 | `MESKD_MAIL_BRAND` | `Meskd Mail` | Title shown in the header and sign-in screen |
 | `MESKD_MAIL_SESSION_MINUTES` | `120` | Idle session lifetime in minutes |
 | `MESKD_MAIL_MAX_SESSIONS` | `100` | Maximum concurrent in-memory sessions |
-| `MESKD_MAIL_SECURE_COOKIES` | `true` | Emit `__Host-` + `Secure` cookies and HSTS (set `false` for plain HTTP LAN access) |
+| `MESKD_MAIL_SECURE_COOKIES` | `true` | Emit `__Host-` + `Secure` cookies, HSTS and COOP (set `false` for plain HTTP LAN access) |
 | `MESKD_MAIL_ACCOUNTS` | empty | Optional comma-separated list of addresses shown only after sign-in when adding another account |
 | `MESKD_MAIL_HONEYPOTS` | empty | Optional comma-separated trap addresses that trigger an IP ban if targeted |
 | `MESKD_MAIL_BAN_MINUTES` | `1440` | Ban duration in minutes for honeypot or decoy hits |
